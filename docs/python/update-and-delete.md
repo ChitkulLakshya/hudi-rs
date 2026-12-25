@@ -82,6 +82,13 @@ print(result.num_deletes)
 A predicate on the record key with `=` or `IN` finds the rows through the record index; any
 other predicate reads the table to find them.
 
+The record index expects each key to be stored once (see
+[Metadata table and record index](create-a-table.md#metadata-table-and-record-index)). When
+`append` or `dynamic_partition_overwrite` has stored a key a second time, deleting the copy that
+the index points to also removes the key from the index. Reads, deletes and upserts by that key
+then no longer find a copy that remains, and an upsert inserts the key again. Unfiltered reads,
+and deletes or updates by another column, still find it.
+
 ## Predicate grammar
 
 `update` and `delete` take one comparison of a column with a literal:

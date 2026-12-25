@@ -151,6 +151,13 @@ upsert or delete find the file holding each key without scanning the table. It a
 read with an `=` or `IN` filter open only the files that hold those keys, when the record key is
 a single string field and the filter is on it or on `_hoodie_record_key`.
 
+The record index expects each key to be stored once, and holds one location per key. A table
+gets a second copy of a key when `append` or `dynamic_partition_overwrite` writes a key that is
+already stored elsewhere in the table. After the copy that the index points to is deleted,
+reads, deletes and upserts by that key no longer find a copy that remains, and an upsert
+inserts the key again. Unfiltered reads, and deletes or updates by another column, still find
+it.
+
 The create arguments `metadata_table_enabled`, `record_index_enabled`,
 `column_stats_enabled` and `partition_stats_enabled` turn these off. Turning the metadata
 table off turns off the indexes stored in it; upserts then find keys by scanning the keys of
