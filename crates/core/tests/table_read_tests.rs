@@ -414,6 +414,51 @@ fn sorted_ids(batches: &[RecordBatch]) -> Vec<String> {
     ids
 }
 
+/// With the metadata table off, a partition whose directory contains another
+/// directory is still read, and an upsert finds the keys stored in it.
+#[tokio::test]
+async fn partition_with_a_subdirectory_is_read_without_the_metadata_table() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await?;
+    let batch = |ids: Vec<&str>, cities: Vec<&str>| {
+        RecordBatch::try_from_iter([
+            (
+                "id",
+                std::sync::Arc::new(StringArray::from(ids)) as arrow_array::ArrayRef,
+            ),
+            ("city", std::sync::Arc::new(StringArray::from(cities))),
+        ])
+        .unwrap()
+    };
+    table
+        .append([batch(vec!["a", "b"], vec!["sf", "nyc"])])
+        .await?;
+
+    let aux = dir.path().join("city=sf/aux");
+    std::fs::create_dir(&aux).unwrap();
+    std::fs::write(aux.join("notes.txt"), "").unwrap();
+
+    let mut table = Table::new(path).await?;
+    assert_eq!(
+        sorted_ids(&table.read(&ReadOptions::new()).await?),
+        ["a", "b"]
+    );
+    let upsert = table.upsert([batch(vec!["a"], vec!["sf"])]).await?;
+    assert_eq!((upsert.num_updates, upsert.num_inserts), (1, 0));
+    assert_eq!(
+        sorted_ids(&table.read(&ReadOptions::new()).await?),
+        ["a", "b"]
+    );
+    Ok(())
+}
+
 /// Two commits that completed in the same millisecond take consecutive
 /// versions in requested order, and the earlier of those versions leaves the
 /// later commit out even though both completed at its completion time.

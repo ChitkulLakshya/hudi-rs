@@ -30,8 +30,8 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::path::Path as ObjPath;
 use object_store::{
-    MultipartUpload, ObjectStore, ObjectStoreExt, ObjectStoreScheme, PutMode, PutOptions,
-    PutPayload, parse_url_opts,
+    ListResult, MultipartUpload, ObjectStore, ObjectStoreExt, ObjectStoreScheme, PutMode,
+    PutOptions, PutPayload, parse_url_opts,
 };
 use url::{Position, Url};
 
@@ -43,6 +43,7 @@ use crate::storage::error::StorageError::{self, Creation, InvalidPath};
 use crate::storage::file_metadata::FileMetadata;
 use crate::storage::reader::StorageReader;
 use crate::storage::util::{join_path_segments, join_url_segments};
+use crate::table::partition::PARTITION_METAFIELD_PREFIX;
 
 #[cfg(test)]
 pub(crate) mod counting;
@@ -650,26 +651,21 @@ impl Storage {
     }
 
     pub async fn list_dirs(&self, subdir: Option<&str>) -> Result<Vec<String>> {
-        let dir_paths = self.list_dirs_as_obj_paths(subdir).await?;
-        let mut dirs = Vec::new();
-        for dir in dir_paths {
-            dirs.push(
-                dir.filename()
-                    .ok_or_else(|| InvalidPath(format!("Failed to get file name from: {dir:?}")))?
-                    .to_string(),
-            )
-        }
-        Ok(dirs)
+        dir_names(&self.list_dirs_as_obj_paths(subdir).await?)
     }
 
     async fn list_dirs_as_obj_paths(&self, subdir: Option<&str>) -> Result<Vec<ObjPath>> {
+        Ok(self.list_with_delimiter(subdir).await?.common_prefixes)
+    }
+
+    /// The files and directories directly under `subdir`.
+    async fn list_with_delimiter(&self, subdir: Option<&str>) -> Result<ListResult> {
         let prefix_url = join_url_segments(&self.base_url, &[subdir.unwrap_or_default()])?;
         let prefix_path = ObjPath::from_url_path(prefix_url.path())?;
-        let list_res = self
+        Ok(self
             .object_store
             .list_with_delimiter(Some(&prefix_path))
-            .await?;
-        Ok(list_res.common_prefixes)
+            .await?)
     }
 
     pub async fn list_files(&self, subdir: Option<&str>) -> Result<Vec<FileMetadata>> {
@@ -683,12 +679,7 @@ impl Storage {
         &self,
         subdir: Option<&str>,
     ) -> Result<(Vec<FileMetadata>, Option<DateTime<Utc>>)> {
-        let prefix_url = join_url_segments(&self.base_url, &[subdir.unwrap_or_default()])?;
-        let prefix_path = ObjPath::from_url_path(prefix_url.path())?;
-        let list_res = self
-            .object_store
-            .list_with_delimiter(Some(&prefix_path))
-            .await?;
+        let list_res = self.list_with_delimiter(subdir).await?;
         let mut file_metadata = Vec::new();
         let mut latest_modified = None;
         for obj_meta in list_res.objects {
@@ -904,27 +895,50 @@ fn injected_store_root(url: &Url) -> String {
 
 /// Get relative paths of leaf directories under a given directory.
 ///
+/// A directory that holds a partition metafile ([`PARTITION_METAFIELD_PREFIX`])
+/// is a partition, and so a leaf, whatever directories it contains. Those are
+/// not descended into, as in Java's `FileSystemBackedTableMetadata`.
+///
 /// **Example**
 /// - /usr/hudi/table_name
 /// - /usr/hudi/table_name/.hoodie
 /// - /usr/hudi/table_name/dt=2024/month=01/day=01
 /// - /usr/hudi/table_name/dt=2025/month=02
+/// - /usr/hudi/table_name/dt=2025/month=02/.hoodie_partition_metadata
+/// - /usr/hudi/table_name/dt=2025/month=02/aux
 ///
-/// the result is \[".hoodie", "dt=2024/mont=01/day=01", "dt=2025/month=02"\]
+/// the result is \[".hoodie", "dt=2024/month=01/day=01", "dt=2025/month=02"\]
 #[async_recursion]
 pub async fn get_leaf_dirs(storage: &Storage, subdir: Option<&str>) -> Result<Vec<String>> {
+    let listed = storage.list_with_delimiter(subdir).await?;
+    let is_partition = listed.objects.iter().any(|object| {
+        object
+            .location
+            .filename()
+            .is_some_and(|name| name.starts_with(PARTITION_METAFIELD_PREFIX))
+    });
+    if is_partition || listed.common_prefixes.is_empty() {
+        return Ok(vec![subdir.unwrap_or_default().to_owned()]);
+    }
     let mut leaf_dirs = Vec::new();
-    let child_dirs = storage.list_dirs(subdir).await?;
-    if child_dirs.is_empty() {
-        leaf_dirs.push(subdir.unwrap_or_default().to_owned());
-    } else {
-        for child_dir in child_dirs {
-            let next_subdir = join_path_segments(subdir.unwrap_or_default(), &child_dir);
-            let curr_leaf_dir = get_leaf_dirs(storage, Some(&next_subdir)).await?;
-            leaf_dirs.extend(curr_leaf_dir);
-        }
+    for child_dir in dir_names(&listed.common_prefixes)? {
+        let next_subdir = join_path_segments(subdir.unwrap_or_default(), &child_dir);
+        let curr_leaf_dir = get_leaf_dirs(storage, Some(&next_subdir)).await?;
+        leaf_dirs.extend(curr_leaf_dir);
     }
     Ok(leaf_dirs)
+}
+
+/// The last segment of each of `dir_paths`.
+fn dir_names(dir_paths: &[ObjPath]) -> Result<Vec<String>> {
+    dir_paths
+        .iter()
+        .map(|dir| {
+            dir.filename()
+                .map(str::to_string)
+                .ok_or_else(|| InvalidPath(format!("Failed to get file name from: {dir:?}")))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1501,6 +1515,47 @@ mod tests {
             vec![""],
             "Listing a leaf dir should get the relative path to itself."
         );
+    }
+
+    /// A partition is found by its metafile, whatever its directory contains, and
+    /// each directory is listed once. One without a metafile is still found when
+    /// it contains no directory.
+    #[tokio::test]
+    async fn get_leaf_dirs_stops_at_a_partition_metafile() {
+        use crate::storage::counting::CountingObjectStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "year=2025/month=01/.hoodie_partition_metadata",
+            "year=2025/month=01/aux/nested/notes.txt",
+            "year=2025/month=02/.hoodie_partition_metadata.parquet",
+            "year=2025/month=02/aux/notes.txt",
+            "year=2025/month=03/a.parquet",
+        ] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let (store, counts) =
+            CountingObjectStore::new(Arc::new(object_store::local::LocalFileSystem::new()));
+        let configs = Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath.as_ref(),
+            base_url.as_str(),
+        )]));
+        let storage = Storage::new_with_object_store(base_url, store, configs);
+
+        let mut leaf_dirs = get_leaf_dirs(&storage, Some("year=2025")).await.unwrap();
+        leaf_dirs.sort();
+        assert_eq!(
+            leaf_dirs,
+            [
+                "year=2025/month=01",
+                "year=2025/month=02",
+                "year=2025/month=03"
+            ]
+        );
+        assert_eq!(counts.delimiter_lists(), 4);
     }
 
     #[tokio::test]
