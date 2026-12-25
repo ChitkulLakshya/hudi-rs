@@ -2086,7 +2086,8 @@ impl Table {
 
     /// The table version when a read of the commit at `timestamp` may use the
     /// record index: the latest commit on table version 8 or later, whose
-    /// metadata table this reader can list.
+    /// metadata table this reader can list, and whose files hold the record
+    /// keys that Spark builds the index from.
     fn record_index_version_for_read(&self, filters: &[Filter], timestamp: &str) -> Option<isize> {
         let metadata_off = self
             .hudi_configs
@@ -2095,7 +2096,7 @@ impl Table {
         if filters.is_empty()
             || metadata_off
             || !self.is_metadata_table_enabled()
-            || !crate::index::is_record_index_enabled(self)
+            || !crate::index::can_locate_by_record_index(self)
             || self.timeline.get_latest_commit_time_as_option() != Some(timestamp)
         {
             return None;

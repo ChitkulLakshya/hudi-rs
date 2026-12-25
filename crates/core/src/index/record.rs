@@ -600,6 +600,21 @@ pub fn is_record_index_enabled(table: &Table) -> bool {
     from_partitions.iter().any(|p| p == "record_index")
 }
 
+/// Whether the record index can locate the table's keys.
+///
+/// Not on a table with `hoodie.populate.meta.fields=false`: Spark builds the
+/// index from the `_hoodie_record_key` column, which the files of such a table
+/// leave empty, so it advertises an index that holds no keys. Writes still
+/// update an enabled index, see [`is_record_index_enabled`].
+pub(crate) fn can_locate_by_record_index(table: &Table) -> bool {
+    use crate::config::table::HudiTableConfig::PopulatesMetaFields;
+    let populates_meta_fields: bool = table
+        .hudi_configs
+        .get_or_default(PopulatesMetaFields)
+        .into();
+    populates_meta_fields && is_record_index_enabled(table)
+}
+
 /// Whether the record index is both advertised and actually populated.
 ///
 /// Java requires BOTH (`isMetadataPartitionAvailable` AND a non-zero file
@@ -609,7 +624,7 @@ pub fn is_record_index_enabled(table: &Table) -> bool {
 /// would answer every lookup with "not found", turning updates into duplicate
 /// inserts and deletes into no-ops.
 pub(crate) async fn record_index_has_file_groups(table: &Table) -> bool {
-    if !is_record_index_enabled(table) {
+    if !can_locate_by_record_index(table) {
         return false;
     }
     mdt_partition_latest_slices_for_write(

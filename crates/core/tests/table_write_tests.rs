@@ -5160,6 +5160,78 @@ async fn test_base_file_footer_omits_bloom_filter_without_meta_fields() {
     );
 }
 
+/// Spark leaves the record index of a table without meta fields without keys, so
+/// writes find the stored keys without it: a delete removes the row and an
+/// upsert updates it rather than storing the key twice.
+#[tokio::test]
+async fn test_cow_writes_find_keys_of_a_spark_table_without_meta_fields() {
+    let sample = hudi_test::SampleTable::V9NonpartitionedRecordIndexNoMetafields;
+    let string_batch = |columns: Vec<(&str, Vec<&str>)>| {
+        RecordBatch::try_from_iter(columns.into_iter().map(|(name, values)| {
+            (
+                name,
+                Arc::new(StringArray::from(values)) as arrow::array::ArrayRef,
+            )
+        }))
+        .unwrap()
+    };
+    let rows = async |path: &str, options: &ReadOptions| {
+        // By a new handle, which reads the index the write left.
+        let batches = Table::new(path).await.unwrap().read(options).await.unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let text = |name: &str, row| {
+                let column = batch.column_by_name(name).unwrap();
+                arrow::util::display::array_value_to_string(column, row).unwrap()
+            };
+            rows.extend((0..batch.num_rows()).map(|row| (text("id", row), text("v", row))));
+        }
+        rows.sort();
+        rows
+    };
+    let k1 = HoodieKey {
+        record_key: "k1".to_string(),
+        partition_path: String::new(),
+    };
+    for (write, expected) in [
+        ("delete", vec![("k2", "b")]),
+        ("delete_keys", vec![("k2", "b")]),
+        ("upsert", vec![("k1", "new"), ("k2", "b"), ("k3", "c")]),
+        ("update", vec![("k1", "new"), ("k2", "b")]),
+    ] {
+        let path = sample.path_to_cow_fresh();
+        let mut table = Table::new(&path).await.unwrap();
+        let result = match write {
+            "delete" => table.delete("id = 'k1'").await,
+            "delete_keys" => table.delete_keys([k1.clone()]).await,
+            "upsert" => {
+                let ids = ("id", vec!["k1", "k3"]);
+                table
+                    .upsert([string_batch(vec![ids, ("v", vec!["new", "c"])])])
+                    .await
+            }
+            _ => {
+                table
+                    .update("id = 'k1'", string_batch(vec![("v", vec!["new"])]))
+                    .await
+            }
+        };
+        let result = result.unwrap();
+        assert_eq!(result.num_deletes + result.num_updates, 1, "{write}");
+
+        let expected: Vec<(String, String)> = expected
+            .into_iter()
+            .map(|(id, v)| (id.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(rows(&path, &ReadOptions::new()).await, expected, "{write}");
+        let by_key = ReadOptions::new()
+            .with_filters([("id", "=", "k1")])
+            .unwrap();
+        let expected: Vec<_> = expected.into_iter().filter(|(id, _)| id == "k1").collect();
+        assert_eq!(rows(&path, &by_key).await, expected, "{write} by key");
+    }
+}
+
 /// Without populated meta fields, copy-on-write upserts and deletes key the
 /// stored rows by their record key fields, with either index.
 #[tokio::test]
@@ -6533,17 +6605,16 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
             record_key: "a".to_string(),
             partition_path: "city=sf".to_string(),
         };
-        let replaced_file_id = match hudi_core::index::for_table_checked(&table).await {
-            index @ hudi_core::index::TableIndex::Record(_) => index
-                .tag_location(&table, std::slice::from_ref(&a))
-                .await
-                .unwrap()[&a]
-                .as_ref()
-                .unwrap()
-                .file_id
-                .clone(),
-            _ => panic!("dynamic={dynamic}: the record index must be built after the append"),
-        };
+        // Asked directly: on such a table neither reads nor writes look keys up in it.
+        let index = hudi_core::index::RecordIndex;
+        let replaced_file_id = index
+            .tag_location(&table, std::slice::from_ref(&a))
+            .await
+            .unwrap()[&a]
+            .as_ref()
+            .unwrap()
+            .file_id
+            .clone();
         let replacement = [partitioned_batch(vec![("a", "sf", 10), ("x", "sf", 11)])];
         if dynamic {
             table
@@ -6561,11 +6632,6 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
                 partition_path: "city=sf".to_string(),
             })
             .collect();
-        let index = hudi_core::index::for_table_checked(&table).await;
-        assert!(
-            matches!(index, hudi_core::index::TableIndex::Record(_)),
-            "dynamic={dynamic}: the lookup must go through the record index"
-        );
         let located = index.tag_location(&table, &keys).await.unwrap();
         let a_location = located[&keys[0]]
             .as_ref()

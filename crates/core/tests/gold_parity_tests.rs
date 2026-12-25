@@ -104,6 +104,10 @@ const EXPECTED_WITHOUT_GOLD: &[&str] = &[
     "v9_lance_txns_simple [Cow]",
     "v9_metadata_only_bootstrap [Cow]",
     "v9_metadata_only_bootstrap [MorAvro]",
+    // For lookups by key on a table without meta fields, asserted directly in
+    // table_read_record_index_tests and table_write_tests.
+    "v9_nonpartitioned_record_index_no_metafields [Cow]",
+    "v9_nonpartitioned_record_index_no_metafields [MorAvro]",
     "v9_trips_lance [Cow]",
     "v9_trips_lance [MorAvro]",
 ];

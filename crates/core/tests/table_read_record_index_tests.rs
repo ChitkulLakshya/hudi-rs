@@ -423,6 +423,24 @@ async fn test_key_filter_on_spark_written_tables() {
     }
 }
 
+/// Spark leaves the record index of a table without meta fields without keys, so
+/// a key filter reads the table without it.
+#[tokio::test]
+async fn test_key_filter_does_not_use_the_index_without_meta_fields() {
+    use hudi_test::{SampleTable, TableFormat};
+    for format in [TableFormat::Cow, TableFormat::MorAvro] {
+        let path = SampleTable::V9NonpartitionedRecordIndexNoMetafields.path(format);
+        let table = Table::new(&path).await.unwrap();
+        for (filter, expected) in [
+            (("id", "=", "k1"), vec!["k1"]),
+            (("id", "IN", "k1,k2"), vec!["k1", "k2"]),
+        ] {
+            let (_, ids) = slices_and_ids(&table, &filters(&[filter])).await;
+            assert_eq!(ids, expected, "{format:?} {filter:?}");
+        }
+    }
+}
+
 /// Create the three-group table with a declared complex key generator at
 /// `version`, so a single-field key is stored as `id:<value>`.
 async fn complex_three_groups(dir: &std::path::Path, version: isize) {

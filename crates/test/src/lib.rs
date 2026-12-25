@@ -620,6 +620,9 @@ pub enum SampleTable {
     V9CleanKeepLatestCommits,
     V9CleanKeepLatestFileVersions,
     V9NestedOrderingField,
+    /// Without meta fields but with a record index, which Spark leaves without keys.
+    /// Schema: id STRING, v STRING. Two rows, each in its own file group.
+    V9NonpartitionedRecordIndexNoMetafields,
     V9NonpartitionedRollback,
     V9TimebasedkeygenEpochmillis,
     V9TimebasedkeygenNonhivestyle,
@@ -709,6 +712,7 @@ impl SampleTable {
 
             Self::V9MetadataOnlyBootstrap
             | Self::V6SchemaOnReadRename
+            | Self::V9NonpartitionedRecordIndexNoMetafields
             | Self::V9TimebasedkeygenNonhivestyle
             | Self::V9TxnsComplexMeta
             | Self::V9TxnsComplexNometa

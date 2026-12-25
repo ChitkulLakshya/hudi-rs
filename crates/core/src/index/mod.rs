@@ -23,7 +23,9 @@ mod secondary;
 mod simple;
 
 pub use record::{RecordIndex, is_record_index_enabled};
-pub(crate) use record::{locate_file_groups, record_index_lookup_concurrency};
+pub(crate) use record::{
+    can_locate_by_record_index, locate_file_groups, record_index_lookup_concurrency,
+};
 pub(crate) use secondary::{locate_file_groups_by_value, secondary_indexes};
 pub use simple::SimpleIndex;
 
@@ -248,7 +250,7 @@ impl TableIndex {
             answers every key as missing, so its writes would insert duplicates"
 )]
 pub fn for_table(table: &Table) -> TableIndex {
-    if is_record_index_enabled(table) {
+    if can_locate_by_record_index(table) {
         TableIndex::Record(RecordIndex)
     } else {
         TableIndex::Simple(SimpleIndex)
@@ -258,7 +260,9 @@ pub fn for_table(table: &Table) -> TableIndex {
 /// Like [`for_table`], but also confirms the record index actually has file
 /// groups before choosing it — an advertised-but-unpopulated index answers
 /// every lookup with "not found", which turns updates into duplicate inserts.
-/// Java applies the same two-part check before tagging.
+/// Java applies the same two-part check before tagging. The index of a table
+/// with `hoodie.populate.meta.fields=false` is not chosen either: Spark leaves
+/// it without keys.
 ///
 /// This is the index the table's writes tag keys with. A writer that routes
 /// rows to the write handles itself looks keys up the same way, all keys of a
