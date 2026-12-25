@@ -350,7 +350,7 @@ async fn append_to_spark_variant_table() {
     let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../test/data/variant/variant_cow.zip");
     let root = hudi_test::extract_test_table_fresh(&zip);
-    let path = root.join("variant_cow");
+    let path = root.path().join("variant_cow");
     let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
     let values = fixture::batch(vec![42], vec![Some(r#"{"origin":"rust"}"#)]);
     let v = values.schema().field_with_name("v").unwrap().clone();
@@ -590,7 +590,7 @@ async fn upsert_shredded_variant_into_spark_cow_and_mor() {
         let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../test/data/variant/{name}.zip"));
         let root = hudi_test::extract_test_table_fresh(&zip);
-        let path = root.join(name);
+        let path = root.path().join(name);
         let uri = path.to_str().unwrap();
         let mut table = Table::new(uri).await.unwrap();
         let values = fixture::batch(

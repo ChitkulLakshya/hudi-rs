@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use arrow_array::{Array, StringArray};
 use hudi_core::table::{ReadOptions, Table};
+use tempfile::TempDir;
 
 const ALL: usize = 4;
 
@@ -143,10 +144,12 @@ async fn test_indexes_are_used_only_when_asked_for() {
 /// built again with that update in it.
 /// The table of the fixture `name` opened as it was before the commits that
 /// followed `create index`, with all of its later files there, and opened now.
-async fn before_and_after_the_rebuild(name: &str) -> (Table, Table) {
+/// The directory that holds it is deleted when the returned [`TempDir`] is dropped.
+async fn before_and_after_the_rebuild(name: &str) -> (Table, Table, TempDir) {
     let zip = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../test/data/secondary_index/{name}.zip"));
-    let path = hudi_test::extract_test_table_fresh(&zip).join(name);
+    let temp_dir = hudi_test::extract_test_table_fresh(&zip);
+    let path = temp_dir.path().join(name);
     let timeline = path.join(".hoodie/timeline");
     let files: Vec<String> = std::fs::read_dir(&timeline)
         .unwrap()
@@ -172,12 +175,12 @@ async fn before_and_after_the_rebuild(name: &str) -> (Table, Table) {
     for file in files.iter().filter(later) {
         std::fs::rename(aside.join(file), timeline.join(file)).unwrap();
     }
-    (before, open_at(&path).await)
+    (before, open_at(&path).await, temp_dir)
 }
 
 #[tokio::test]
 async fn test_an_index_built_after_the_snapshot_is_not_used() {
-    let (before, after) = before_and_after_the_rebuild("cow_rebuilt").await;
+    let (before, after, _temp_dir) = before_and_after_the_rebuild("cow_rebuilt").await;
     let b1 = || vec!["b1".to_string()];
     let read = |city| filters(&[("city", "=", city)]);
     assert_eq!(slices_and_ids(&before, &read("old")).await, (3, b1()));
@@ -192,7 +195,7 @@ async fn test_an_index_built_after_the_snapshot_is_not_used() {
 /// Asynchronous indexing builds with an instant like those of the commits.
 #[tokio::test]
 async fn test_an_index_built_asynchronously_after_the_snapshot_is_not_used() {
-    let (before, after) = before_and_after_the_rebuild("cow_rebuilt_async").await;
+    let (before, after, _temp_dir) = before_and_after_the_rebuild("cow_rebuilt_async").await;
     let one = |id: &str| vec![id.to_string()];
     let read = |city| filters(&[("city", "=", city)]);
     assert_eq!(slices_and_ids(&before, &read("old")).await, (3, one("b1")));
@@ -208,7 +211,8 @@ async fn test_an_index_built_asynchronously_after_the_snapshot_is_not_used() {
 #[tokio::test]
 async fn test_an_index_without_base_files_is_not_used() {
     let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/secondary_index/cow.zip");
-    let path = hudi_test::extract_test_table_fresh(&zip).join("cow");
+    let temp_dir = hudi_test::extract_test_table_fresh(&zip);
+    let path = temp_dir.path().join("cow");
     let table = open_at(&path).await;
     // As left by dropping the index and starting to build it again: each shard
     // has only its first, empty log file.
@@ -232,7 +236,8 @@ async fn test_an_index_without_base_files_is_not_used() {
 async fn test_a_record_index_being_built_again_is_not_used() {
     let zip =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/secondary_index/cow_rebuilt.zip");
-    let path = hudi_test::extract_test_table_fresh(&zip).join("cow_rebuilt");
+    let dir = hudi_test::extract_test_table_fresh(&zip);
+    let path = dir.path().join("cow_rebuilt");
     let table = Table::new(path.to_str().unwrap()).await.unwrap();
     let key = filters(&[("id", "=", "b1")]);
     let b1 = vec!["b1".to_string()];

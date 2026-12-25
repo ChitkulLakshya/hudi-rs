@@ -1257,7 +1257,9 @@ mod v6_tables {
             let zip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
                 "../test/data/quickstart_trips_table/mor/avro/table_pending_compaction_v6.zip",
             );
-            let table_dir = hudi_test::extract_test_table_fresh(&zip)
+            let temp_dir = hudi_test::extract_test_table_fresh(&zip);
+            let table_dir = temp_dir
+                .path()
                 .join(QuickstartTripsTable::MorPendingCompactionV6.as_ref());
             let hoodie = table_dir.join(".hoodie");
             std::fs::copy(
@@ -1300,7 +1302,9 @@ mod v6_tables {
             let zip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
                 "../test/data/quickstart_trips_table/mor/avro/table_pending_compaction_v6.zip",
             );
-            let table_dir = hudi_test::extract_test_table_fresh(&zip)
+            let temp_dir = hudi_test::extract_test_table_fresh(&zip);
+            let table_dir = temp_dir
+                .path()
                 .join(QuickstartTripsTable::MorPendingCompactionV6.as_ref());
             std::fs::remove_file(table_dir.join(format!(".hoodie/{UPDATE_B}.deltacommit")))
                 .unwrap();
@@ -4967,7 +4971,8 @@ mod schema_on_write_evolution {
     async fn test_stats_written_before_int_to_string_do_not_prune() -> Result<()> {
         let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../test/data/schema_evolution/int_to_string_cow.zip");
-        let path = hudi_test::extract_test_table_fresh(&zip).join("int_to_string_cow");
+        let temp_dir = hudi_test::extract_test_table_fresh(&zip);
+        let path = temp_dir.path().join("int_to_string_cow");
         for metadata_enabled in ["true", "false"] {
             let table = Table::new_with_options(
                 path.to_str().unwrap(),

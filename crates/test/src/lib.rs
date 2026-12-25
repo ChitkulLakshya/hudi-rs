@@ -19,14 +19,16 @@
 
 use arrow_array::{BooleanArray, Float64Array, Int32Array, RecordBatch};
 use std::collections::hash_map::DefaultHasher;
+use std::fmt;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 use strum_macros::{AsRefStr, EnumIter, EnumString};
-use tempfile::{Builder as TempDirBuilder, tempdir};
+use tempfile::{Builder as TempDirBuilder, TempDir, tempdir};
 use url::Url;
 use zip::ZipArchive;
 
@@ -104,18 +106,62 @@ pub fn extract_test_table(zip_path: &Path) -> PathBuf {
     }
 }
 
-/// Extracts a fixture into a unique temp directory.
+/// Extracts a fixture into a unique temp directory, deleted when the returned
+/// [`TempDir`] is dropped: keep it for as long as the table is used.
 ///
 /// Use this only for tests that mutate the extracted table in place. Normal
 /// readers should use [`extract_test_table`], which reuses a bounded fixture
 /// cache keyed by zip path and metadata.
-pub fn extract_test_table_fresh(zip_path: &Path) -> PathBuf {
+pub fn extract_test_table_fresh(zip_path: &Path) -> TempDir {
     let temp_dir = tempdir().expect("create temp fixture dir");
-    let target_dir = temp_dir.path().to_path_buf();
-    extract_zip_to_dir(zip_path, &target_dir);
-    let kept_dir = temp_dir.keep();
-    debug_assert_eq!(kept_dir, target_dir);
-    target_dir
+    extract_zip_to_dir(zip_path, temp_dir.path());
+    temp_dir
+}
+
+/// A test's own copy of a fixture table, which derefs to the table's path.
+///
+/// The copy is deleted when this is dropped, so bind it to a variable that
+/// lives as long as the table is used. Passing `&sample.path_to_cow_fresh()`
+/// straight to a call deletes the copy at the end of that statement.
+#[derive(Debug)]
+#[must_use = "the copy of the table is deleted when this is dropped"]
+pub struct FreshTable {
+    path: String,
+    _temp_dir: TempDir,
+}
+
+impl FreshTable {
+    fn extract(zip_path: &Path, table_name: &str) -> Self {
+        let temp_dir = extract_test_table_fresh(zip_path);
+        let path = temp_dir.path().join(table_name);
+        Self {
+            path: path.to_str().unwrap().to_string(),
+            _temp_dir: temp_dir,
+        }
+    }
+}
+
+impl Deref for FreshTable {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.path
+    }
+}
+
+impl<T: ?Sized> AsRef<T> for FreshTable
+where
+    str: AsRef<T>,
+{
+    fn as_ref(&self) -> &T {
+        self.path.as_str().as_ref()
+    }
+}
+
+impl fmt::Display for FreshTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.path)
+    }
 }
 
 fn cached_extract_dir(zip_path: &Path) -> PathBuf {
@@ -525,10 +571,8 @@ impl QuickstartTripsTable {
         path_buf.to_str().unwrap().to_string()
     }
 
-    pub fn path_fresh(&self, format: TableFormat) -> String {
-        let zip_path = self.zip_path_for(format);
-        let path_buf = extract_test_table_fresh(zip_path.as_ref()).join(self.as_ref());
-        path_buf.to_str().unwrap().to_string()
+    pub fn path_fresh(&self, format: TableFormat) -> FreshTable {
+        FreshTable::extract(self.zip_path_for(format).as_ref(), self.as_ref())
     }
 
     /// Where this fixture's Spark snapshot lives.
@@ -759,17 +803,15 @@ impl SampleTable {
             .to_string()
     }
 
-    pub fn path_fresh(&self, format: TableFormat) -> String {
-        let zip_path = self.zip_path_for(format);
-        let path_buf = extract_test_table_fresh(zip_path.as_ref()).join(self.as_ref());
-        path_buf.to_str().unwrap().to_string()
+    pub fn path_fresh(&self, format: TableFormat) -> FreshTable {
+        FreshTable::extract(self.zip_path_for(format).as_ref(), self.as_ref())
     }
 
     pub fn path_to_cow(&self) -> String {
         self.path(TableFormat::Cow)
     }
 
-    pub fn path_to_cow_fresh(&self) -> String {
+    pub fn path_to_cow_fresh(&self) -> FreshTable {
         self.path_fresh(TableFormat::Cow)
     }
 
@@ -777,7 +819,7 @@ impl SampleTable {
         self.path(TableFormat::MorParquet)
     }
 
-    pub fn path_to_mor_parquet_fresh(&self) -> String {
+    pub fn path_to_mor_parquet_fresh(&self) -> FreshTable {
         self.path_fresh(TableFormat::MorParquet)
     }
 
@@ -828,6 +870,21 @@ mod tests {
                 files.push(path);
             }
         }
+    }
+
+    #[test]
+    fn fresh_copy_is_deleted_when_dropped() {
+        let sample = SampleTable::V6Empty;
+        let first = sample.path_to_cow_fresh();
+        let second = sample.path_to_cow_fresh();
+        assert_ne!(*first, *second);
+
+        let root = |table: &str| std::path::Path::new(table).parent().unwrap().to_path_buf();
+        let (first_root, second_root) = (root(&first), root(&second));
+        assert!(std::path::Path::new(&first).join(".hoodie").is_dir());
+        drop(first);
+        assert!(!first_root.exists());
+        assert!(second_root.exists());
     }
 
     #[test]
