@@ -20,7 +20,7 @@
 //!
 //! At write start, any pending data instant (fenced but never completed) is
 //! rolled back: a `rollback` plan listing its marker-listed base/log files is
-//! persisted, those files are deleted (tv8+ rollback is deletion-only), its
+//! persisted, those files are deleted (a rollback only deletes files), its
 //! MDT log files and any orphaned MDT deltacommit are removed, the failed
 //! instant's fencing files are deleted, the rollback completes, and the
 //! marker dir is cleaned up. A rollback interrupted after its plan was
@@ -41,9 +41,10 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
-use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::append::{generate_instant_time, is_layout_two, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
+use crate::write::table_version;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 
@@ -93,6 +94,14 @@ impl PendingKind {
             PendingKind::Compaction => action == "compaction",
         }
     }
+}
+
+/// Whether a pending instant of `action` on timeline layout 1 may be a
+/// clustering, which layout 2 names `clustering` instead. It belongs to the
+/// engine that scheduled it (Java `getInflightTimelineExcludeCompactionAndClustering`),
+/// so it is neither rolled back nor taken for another writer.
+pub(crate) fn may_be_clustering_on_layout_one(action: &str) -> bool {
+    action == "replacecommit"
 }
 
 /// Roll back all pending data instants (Java `rollbackFailedWrites`, EAGER).
@@ -182,8 +191,11 @@ async fn rollback_pending_instants(
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
     let (mut pending, pending_rollbacks, completed) = find_pending_instants(listing);
+    let layout_two = is_layout_two(table);
     pending.retain(|instant| {
-        kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
+        kind.matches(&instant.action)
+            && (layout_two || !may_be_clustering_on_layout_one(&instant.action))
+            && only.is_none_or(|only| instant.timestamp == only)
     });
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
@@ -522,8 +534,8 @@ pub(crate) fn timeline_listing(files: &[FileMetadata]) -> TimelineListing {
     TimelineListing { pending, completed }
 }
 
-/// Java `MarkerBasedRollbackStrategy` at table version 8+: one request per
-/// marker, deleting the file whether base or log, by absolute path.
+/// Java `MarkerBasedRollbackStrategy`: one request per marker, deleting the
+/// file by absolute path. Below table version 8 only base files are deleted.
 async fn rollback_requests_from_markers(
     table: &Table,
     storage: &Storage,
@@ -537,9 +549,15 @@ async fn rollback_requests_from_markers(
     let base = base.as_str().trim_end_matches('/');
     let mut requests = Vec::new();
     for marker in &markers {
-        let Some((file_path, _io_type)) = parse_marker_name(marker) else {
+        let Some((file_path, io_type)) = parse_marker_name(marker) else {
             continue;
         };
+        if io_type == "APPEND" && table_version(table) < 8 {
+            return Err(CoreError::Unsupported(format!(
+                "pending write {failed_ts} appended to log files, which below table version 8 \
+                 is rolled back with rollback blocks; roll it back with the engine that wrote it"
+            )));
+        }
         let (partition, file_name) = match file_path.rsplit_once('/') {
             Some((partition, name)) => (partition, name),
             None => ("", file_path.as_str()),
@@ -751,16 +769,19 @@ async fn rollback_instant(
         version: Some(1),
         instants_rollback: vec![target],
     };
-    // Rollback runs only on timeline layout 2 (enforced by
-    // `ensure_writable_table_version`), so completed rollbacks always carry a
-    // distinct completion timestamp.
-    let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
-        &table.hudi_configs,
-    ))
-    .await;
+    // Timeline layout 1 records no completion times.
+    let completed_name = if is_layout_two(table) {
+        let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        format!("{rollback_ts}_{completion}.rollback")
+    } else {
+        format!("{rollback_ts}.rollback")
+    };
     storage
         .put_file_if_absent(
-            &format!("{timeline_dir}/{rollback_ts}_{completion}.rollback"),
+            &format!("{timeline_dir}/{completed_name}"),
             metadata.to_avro_bytes()?,
         )
         .await?;

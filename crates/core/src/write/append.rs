@@ -50,7 +50,10 @@ use crate::write::keygen::{
     VALIDATION_INSTANT, hoodie_keys_for_batch, hoodie_keys_for_batch_with_offset,
     relative_data_path,
 };
+use crate::write::markers::{Marker, delete_written_markers, write_markers};
 use crate::write::metadata::{RecordIndexInserts, is_column_stats_enabled};
+use crate::write::rollback::rollback_failed_writes;
+use crate::write::transaction::ensure_not_rolled_back;
 use crate::write::{WriteResult, table_version};
 
 static LAST_EPOCH_MILLIS: AtomicI64 = AtomicI64::new(0);
@@ -588,11 +591,10 @@ fn ensure_rows_present(batches: &[RecordBatch]) -> Result<usize> {
 /// unpartitioned append-only table with `hoodie.populate.meta.fields=false`
 /// and no metadata table, in the layout 0.x readers expect.
 ///
-/// The completed commit is the only timeline file it writes. It takes no
-/// lock, fences no requested or inflight instant, rolls back no earlier
-/// failed write, and writes no markers and no archival, so it does not share
-/// `complete_write` with the version 8 path, and a crashed write leaves
-/// nothing on the timeline for a later writer to roll back.
+/// Like a version 8 write it rolls back earlier failed writes, fences its
+/// instant and stores a marker before the base file, so the next write rolls
+/// it back when it crashes. It does no archival and writes no metadata table,
+/// so it does not share `complete_write` with the version 8 path.
 async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
     crate::write::lock::ensure_supported_concurrency(&table.hudi_configs)?;
     ensure_batches_share_schema(batches)?;
@@ -605,14 +607,43 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     ensure_no_metadata_table(table).await?;
     // The commit records the write schema as Avro; refuse before any file is written.
     let schema_json = arrow_schema_to_avro_json(schema.as_ref())?;
+    crate::write::heartbeat::HeartbeatSettings::from_configs(&table.hudi_configs)?;
 
+    let listed = table.timeline.list_active_timeline().await?;
+    let rolled_back = rollback_failed_writes(table, &listed.files).await?;
+    table
+        .timeline
+        .reload_completed_commits_from((!rolled_back).then_some(listed))
+        .await?;
+
+    let storage = table.file_system_view.storage.clone();
+    let fence = crate::write::WriteFence::new(table, false)?;
+    let inflight_bytes = crate::write::inflight_commit_metadata_bytes("BULK_INSERT", false)?;
+    let lock = crate::write::lock::lock_provider_for(table);
+    let critical_section = lock.lock().await?;
     let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
         &table.hudi_configs,
     ))
     .await;
+    fence
+        .fence(
+            &instant,
+            Action::Commit,
+            Vec::new(),
+            inflight_bytes,
+            critical_section,
+            async { Ok(()) },
+        )
+        .await?;
+
     let file_id = format!("bulk-insert-{instant}");
     let base_file_path = format!("{file_id}_0-0-0_{instant}.parquet");
-    let storage = table.file_system_view.storage.clone();
+    write_markers(
+        storage.as_ref(),
+        &instant,
+        &[Marker::create("", &base_file_path)],
+    )
+    .await?;
     let encoded = encode_parquet(
         parquet_writer_props(&table.hudi_configs),
         base_file_bloom_filter_config(&table.hudi_configs),
@@ -648,21 +679,30 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     };
     let commit_relative_path = Instant::new_completed(instant.clone(), Action::Commit, None)?
         .relative_path_with_base(HUDI_METADATA_DIR)?;
-    if let Err(error) = storage
-        .put_file(&commit_relative_path, commit.to_json_bytes()?)
-        .await
-    {
-        // An errored PUT may still have stored the commit, which needs the
-        // base file. Without the commit the file must go: no requested
-        // instant marks it pending, so it reads as committed once a later
-        // commit starts the timeline after this instant.
-        if let Ok(false) = storage.exists(&commit_relative_path).await {
-            let _ = storage.delete_file(&base_file_path).await;
-        }
-        return Err(error.into());
-    }
-    // The commit is durable; a failed refresh must not turn it into an error.
-    let _ = table.timeline.reload_completed_commits().await;
+    let commit_bytes = commit.to_json_bytes()?;
+    table.heartbeats.ensure_not_expired(&instant)?;
+    let critical_section = lock.lock().await?;
+    ensure_not_rolled_back(
+        table,
+        &instant,
+        &Action::Commit,
+        std::slice::from_ref(&base_file_path),
+    )
+    .await?;
+    // An errored PUT may still have stored the commit, which needs the base
+    // file, so the file stays: the next write rolls it back only if the
+    // instant is still pending.
+    storage
+        .put_file_if_absent(&commit_relative_path, commit_bytes)
+        .await?;
+    drop(critical_section);
+    // The commit is durable; nothing from here on may turn it into an error.
+    let heartbeats = table.heartbeats.clone();
+    let (_, _, _) = futures::join!(
+        delete_written_markers(storage.as_ref(), &instant),
+        heartbeats.stop(&instant),
+        table.timeline.reload_completed_commits(),
+    );
     table.clear_read_caches();
     Ok(WriteResult {
         requested_time: Some(instant),
@@ -1792,6 +1832,7 @@ mod version_6_tests {
     use arrow::record_batch::RecordBatch;
     use arrow_schema::{DataType, Field, Schema};
 
+    use crate::error::CoreError;
     use crate::storage::Storage;
     use crate::storage::fault::{FaultyPutStore, PutFault};
     use crate::table::{ReadOptions, Table};
@@ -1863,8 +1904,8 @@ mod version_6_tests {
         }
     }
 
-    /// A later commit moves the timeline start past the failed instant, so a
-    /// base file left without its commit would then read as committed.
+    /// An errored commit PUT that stored the commit is committed; one that did
+    /// not is rolled back by the next write.
     #[tokio::test]
     async fn test_failed_commit_put_then_append_reads_only_committed_rows() {
         for (fault, rows_after_retry) in [(PutFault::LandedThenError, 5), (PutFault::NotLanded, 3)]
@@ -1879,6 +1920,154 @@ mod version_6_tests {
             retry.append([id_batch(vec![3, 4, 5])]).await.unwrap();
             assert_eq!(row_count(uri).await, rows_after_retry, "{fault:?}");
         }
+    }
+
+    /// The names under `.hoodie` and the table's data files, sorted.
+    fn listing(base_dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
+        let names = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_type().unwrap().is_file())
+                .map(|entry| entry.file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        (names(&base_dir.join(".hoodie")), names(base_dir))
+    }
+
+    /// A write whose commit was never stored, as after a crash, stays pending
+    /// on the timeline, and the next write rolls it back: its rows do not come
+    /// back, not even once the timeline starts after it.
+    #[tokio::test]
+    async fn test_crashed_append_is_rolled_back_by_the_next() {
+        for commits_before in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut table = version_6_table(dir.path()).await;
+            let mut first_commit = None;
+            if commits_before == 1 {
+                let result = table.append([id_batch(vec![10])]).await.unwrap();
+                first_commit = result.requested_time;
+            }
+            fault_commit_put(&mut table, PutFault::NotLanded);
+            assert!(table.append([id_batch(vec![1, 2])]).await.is_err());
+
+            let (timeline, data) = listing(dir.path());
+            let requested = timeline
+                .iter()
+                .find(|name| {
+                    name.ends_with(".commit.requested")
+                        && !first_commit.as_ref().is_some_and(|ts| name.starts_with(ts))
+                })
+                .expect("the crashed write is pending");
+            let crashed = requested.trim_end_matches(".commit.requested").to_string();
+            assert!(timeline.contains(&format!("{crashed}.inflight")));
+            assert!(data.iter().any(|name| name.contains(&crashed)));
+            assert_eq!(row_count(uri).await, commits_before);
+
+            let mut next = Table::new(uri).await.unwrap();
+            next.append([id_batch(vec![3, 4, 5])]).await.unwrap();
+            assert_eq!(row_count(uri).await, 3 + commits_before);
+            let (timeline, data) = listing(dir.path());
+            assert!(!data.iter().any(|name| name.contains(&crashed)));
+            assert!(!timeline.iter().any(|name| name.starts_with(&crashed)));
+            assert!(
+                timeline
+                    .iter()
+                    .any(|name| name.len() == "20260101000000000.rollback".len()
+                        && name.ends_with(".rollback")),
+                "a rollback completes without a completion time on layout 1: {timeline:?}"
+            );
+            assert!(
+                !dir.path()
+                    .join(".hoodie/.temp")
+                    .join(&crashed)
+                    .join("MARKERS0")
+                    .exists()
+            );
+
+            if let Some(first_commit) = first_commit {
+                for state in [".commit", ".inflight", ".commit.requested"] {
+                    std::fs::remove_file(dir.path().join(format!(".hoodie/{first_commit}{state}")))
+                        .unwrap();
+                }
+                // Both files before the timeline start now read as committed.
+                assert_eq!(row_count(uri).await, 4);
+            }
+        }
+    }
+
+    /// A completed write leaves its instant's three files, and neither its
+    /// markers nor its heartbeat.
+    #[tokio::test]
+    async fn test_append_leaves_no_markers_or_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let result = table.append([id_batch(vec![1])]).await.unwrap();
+        let instant = result.requested_time.unwrap();
+        assert_eq!(result.completion_time, None);
+        let (timeline, _) = listing(dir.path());
+        let of_instant: Vec<_> = timeline
+            .iter()
+            .filter(|n| n.starts_with(&instant))
+            .collect();
+        assert_eq!(
+            of_instant,
+            [
+                &format!("{instant}.commit"),
+                &format!("{instant}.commit.requested"),
+                &format!("{instant}.inflight"),
+            ]
+        );
+        let hoodie_dir = dir.path().join(".hoodie");
+        assert!(
+            !hoodie_dir
+                .join(format!(".temp/{instant}/MARKERS0"))
+                .exists()
+        );
+        assert!(!hoodie_dir.join(format!(".heartbeat/{instant}")).exists());
+    }
+
+    /// On layout 1 a pending clustering is a `replacecommit`. It belongs to
+    /// the engine that scheduled it, so an append leaves it and still commits.
+    #[tokio::test]
+    async fn test_append_leaves_a_pending_replacecommit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let pending = dir
+            .path()
+            .join(".hoodie/20240101000000000.replacecommit.requested");
+        std::fs::write(&pending, b"").unwrap();
+        table.append([id_batch(vec![1, 2])]).await.unwrap();
+        assert!(pending.exists());
+        assert_eq!(row_count(dir.path().to_str().unwrap()).await, 2);
+    }
+
+    /// Below table version 8 a log append is rolled back with rollback blocks,
+    /// which are not written here, so such a pending write is refused as it is.
+    #[tokio::test]
+    async fn test_append_refuses_to_roll_back_a_pending_log_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let hoodie_dir = dir.path().join(".hoodie");
+        let failed = "20240101000000000";
+        for name in ["deltacommit.requested", "deltacommit.inflight"] {
+            std::fs::write(hoodie_dir.join(format!("{failed}.{name}")), b"").unwrap();
+        }
+        let markers = hoodie_dir.join(format!(".temp/{failed}"));
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::write(
+            markers.join(format!("f1_0-0-0_{failed}.parquet.marker.APPEND")),
+            b"",
+        )
+        .unwrap();
+        let error = table.append([id_batch(vec![1])]).await.unwrap_err();
+        assert!(matches!(error, CoreError::Unsupported(_)), "{error:?}");
+        let (timeline, data) = listing(dir.path());
+        assert!(data.is_empty());
+        assert!(!timeline.iter().any(|name| name.contains("rollback")));
     }
 
     #[tokio::test]

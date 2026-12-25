@@ -557,6 +557,9 @@ pub(crate) struct WriteFence {
     /// Whether a completed `commit` is a compaction, which completes beside a
     /// write on a merge-on-read table.
     commit_is_compaction: bool,
+    /// Whether the timeline is of layout 2, which tells a pending clustering
+    /// from a pending replacecommit.
+    layout_two: bool,
     fences_metadata_commit: bool,
     /// For an instant of `Table::start_commit`, the pending writes its start
     /// found failed. Those, and the open instants this handle keeps, are not
@@ -583,6 +586,7 @@ impl WriteFence {
                 .map(|instant| instant.requested_time.clone())
                 .collect(),
             commit_is_compaction: table.is_mor(),
+            layout_two: append::is_layout_two(table),
             fences_metadata_commit,
             staged_start: None,
         })
@@ -731,7 +735,10 @@ impl WriteFence {
         };
         for pending in &listing.pending {
             if pending.timestamp != instant {
-                if is_write(&pending.action) && !not_a_writer(&pending.timestamp) {
+                let is_writer = is_write(&pending.action)
+                    && (self.layout_two
+                        || !rollback::may_be_clustering_on_layout_one(&pending.action));
+                if is_writer && !not_a_writer(&pending.timestamp) {
                     return conflict(format!(
                         "{} {} of another writer is pending",
                         pending.action, pending.timestamp
