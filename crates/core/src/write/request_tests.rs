@@ -641,6 +641,168 @@ async fn test_rollback_batches_metadata_partition_listings_and_log_deletes() {
     assert!(instant_delete.start >= logs_done, "{deletes:?}");
 }
 
+/// Rolling back a metadata compaction that never completed lists the metadata
+/// partitions together and deletes the compaction's base files in one batch,
+/// before its fencing files: the inflight, then the requested.
+#[tokio::test(start_paused = true)]
+async fn test_rollback_metadata_compaction_batches_listings_and_base_file_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = record_all_storage_requests(DELAY);
+    let storage = crate::storage::Storage::new_with_base_url(
+        url::Url::from_directory_path(dir.path()).unwrap(),
+    )
+    .unwrap();
+    let partitions = ["files", "column_stats", "record_index", "partition_stats"];
+    for partition in partitions {
+        for name in ["id-0_0-0-0_123.hfile", "id-0_0-0-0_100.hfile"] {
+            storage
+                .put_file(&format!(".hoodie/metadata/{partition}/{name}"), vec![1])
+                .await
+                .unwrap();
+        }
+    }
+    let timeline = ".hoodie/metadata/.hoodie/timeline";
+    let fencing = [
+        "123.compaction.inflight".to_string(),
+        "123.compaction.requested".to_string(),
+    ];
+    for name in &fencing {
+        storage
+            .put_file(&format!("{timeline}/{name}"), vec![1])
+            .await
+            .unwrap();
+    }
+
+    // Count streams before the recorder splits them into individual deletes.
+    let (store, counts) =
+        crate::storage::counting::CountingObjectStore::new(storage.object_store.clone());
+    let counted = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    super::metadata_compaction::rollback_metadata_compaction(&counted, "123", &fencing)
+        .await
+        .unwrap();
+    // One batch of base files, then the inflight and the requested.
+    assert_eq!(counts.delete_streams(), 3);
+
+    let lists: Vec<_> = partitions
+        .iter()
+        .map(|partition| {
+            let mut lists = recording
+                .log
+                .matching(RequestKind::List, &format!("metadata/{partition}"));
+            assert_eq!(lists.len(), 1, "{lists:?}");
+            lists.pop().unwrap()
+        })
+        .collect();
+    assert_eq!(serial_round_trips(&lists), 1, "{lists:?}");
+    let deletes = recording.log.matching(RequestKind::Delete, "");
+    assert_eq!(deletes.len(), partitions.len() + 2, "{deletes:?}");
+    let (base_files, fencing_deletes) = deletes.split_at(partitions.len());
+    assert!(
+        base_files.iter().all(|r| r.path.ends_with("_123.hfile")),
+        "{deletes:?}"
+    );
+    assert_eq!(serial_round_trips(base_files), 1, "{base_files:?}");
+    let listings_done = lists.iter().map(|r| r.end).max().unwrap();
+    assert!(
+        base_files.iter().all(|r| r.start >= listings_done),
+        "{deletes:?}"
+    );
+    let base_files_done = base_files.iter().map(|r| r.end).max().unwrap();
+    let [inflight, requested] = fencing_deletes else {
+        panic!("{deletes:?}");
+    };
+    assert!(inflight.path.ends_with(&fencing[0]), "{deletes:?}");
+    assert!(requested.path.ends_with(&fencing[1]), "{deletes:?}");
+    assert!(inflight.start >= base_files_done, "{deletes:?}");
+    assert!(requested.start >= inflight.end, "{deletes:?}");
+
+    for partition in partitions {
+        let dir = format!(".hoodie/metadata/{partition}");
+        assert!(
+            !storage
+                .exists(&format!("{dir}/id-0_0-0-0_123.hfile"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .exists(&format!("{dir}/id-0_0-0-0_100.hfile"))
+                .await
+                .unwrap()
+        );
+    }
+    for name in &fencing {
+        assert!(!storage.exists(&format!("{timeline}/{name}")).await.unwrap());
+    }
+}
+
+/// A base file that fails to delete keeps the compaction's fencing files for
+/// the next write to roll back again, and does not stop the other deletes.
+#[tokio::test]
+async fn test_rollback_metadata_compaction_base_file_delete_failure_keeps_fencing_files() {
+    use crate::storage::{Storage, fault::DeleteFails};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage =
+        Storage::new_with_base_url(url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let a = ".hoodie/metadata/files/files-0000-0_0-0-0_123.hfile";
+    let b = ".hoodie/metadata/column_stats/col-stats-0000-0_0-0-0_123.hfile";
+    let timeline = ".hoodie/metadata/.hoodie/timeline";
+    let fencing = [
+        "123.compaction.inflight".to_string(),
+        "123.compaction.requested".to_string(),
+    ];
+    let fencing_paths: Vec<String> = fencing
+        .iter()
+        .map(|name| format!("{timeline}/{name}"))
+        .collect();
+    for path in [a, b]
+        .into_iter()
+        .chain(fencing_paths.iter().map(String::as_str))
+    {
+        storage.put_file(path, vec![1]).await.unwrap();
+    }
+    // Listing order varies. Fail the first base file so a fail-fast loop would leave both.
+    static FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let failing = Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        Arc::new(DeleteFails(storage.object_store.clone(), |path| {
+            path.ends_with("_123.hfile") && FAILED.get_or_init(|| path.to_owned()) == path
+        })),
+        storage.hudi_configs.clone(),
+    );
+    assert!(
+        super::metadata_compaction::rollback_metadata_compaction(&failing, "123", &fencing)
+            .await
+            .is_err()
+    );
+    let failed = FAILED.get().unwrap();
+    for path in [a, b] {
+        assert_eq!(
+            storage.exists(path).await.unwrap(),
+            failed.ends_with(path),
+            "{path}"
+        );
+    }
+    for path in &fencing_paths {
+        assert!(storage.exists(path).await.unwrap(), "{path}");
+    }
+
+    super::metadata_compaction::rollback_metadata_compaction(&storage, "123", &fencing)
+        .await
+        .unwrap();
+    for path in [a, b]
+        .into_iter()
+        .chain(fencing_paths.iter().map(String::as_str))
+    {
+        assert!(!storage.exists(path).await.unwrap(), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn test_rollback_metadata_log_delete_failure_preserves_instant_for_retry() {
     use crate::storage::{Storage, fault::DeleteFails};

@@ -52,6 +52,8 @@ use crate::storage::Storage;
 use crate::table::Table;
 use crate::timeline::instant::Action;
 use crate::timeline::selector::InstantRange;
+use crate::util::concurrency::bounded_in_order;
+use crate::write::metadata::MAX_CONCURRENT_LISTS;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 pub(crate) const MDT_TIMELINE: &str = ".hoodie/metadata/.hoodie/timeline";
@@ -294,20 +296,29 @@ pub(crate) async fn compact_metadata_table_if_needed(
 /// Delete what a compaction that never completed wrote: its base files, then
 /// its fencing files. Its base files are not read before the commit
 /// completes, and a slice's log files stay where they were.
-async fn rollback_metadata_compaction(
+pub(super) async fn rollback_metadata_compaction(
     storage: &Storage,
     instant: &str,
     fencing: &[String],
 ) -> Result<()> {
-    let suffix = format!("_{instant}.hfile");
-    for partition in list_metadata_partitions(storage).await? {
+    let suffix = &format!("_{instant}.hfile");
+    let partitions = list_metadata_partitions(storage).await?;
+    let base_files = bounded_in_order(&partitions, MAX_CONCURRENT_LISTS, |partition| async move {
         let dir = format!("{METADATA_BASE}/{partition}");
-        for file in storage.list_files(Some(&dir)).await? {
-            if file.name.ends_with(&suffix) {
-                storage.delete_file(&format!("{dir}/{}", file.name)).await?;
-            }
-        }
-    }
+        Ok(storage
+            .list_files(Some(&dir))
+            .await?
+            .into_iter()
+            .filter(|file| file.name.ends_with(suffix))
+            .map(|file| format!("{dir}/{}", file.name))
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    // All base files go before the fencing files, so a failed delete leaves the
+    // instant pending for the next write to roll back again.
+    storage
+        .delete_files(base_files.into_iter().flatten().collect())
+        .await?;
     for name in fencing
         .iter()
         .filter(|name| name.ends_with(".inflight"))
